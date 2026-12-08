@@ -230,6 +230,17 @@ export default function App() {
           );
         }
       });
+
+    apiFetchJson<GamesMapDirectoryResponse>('/api/directories/gamesmap')
+      .then((dir) => {
+        if (!cancelled && dir && Array.isArray(dir.companies)) {
+          setGamesMapData(dir);
+        }
+      })
+      .catch(() => {
+        // Ignore background prefetch failures; explicit click handles error UI.
+      });
+
     return () => {
       cancelled = true;
     };
@@ -346,7 +357,8 @@ export default function App() {
   };
 
   const handleLoadGamesMapScope = async (
-    scope: 'berlin' | 'careers' | 'all' | 'export'
+    scope: 'berlin' | 'careers' | 'all' | 'export',
+    autoScan = false
   ) => {
     const data = await fetchOrGetGamesMap();
     if (!data) return;
@@ -372,6 +384,7 @@ export default function App() {
 
     const urls = Array.from(new Set(filtered.map((c) => c.scanUrl).filter(Boolean)));
     setWebsitesText(urls.join('\n'));
+    setDiscoveryMode('websites');
     const gamePreset = SEARCH_PRESETS.find((p) => p.label.includes('Game Dev'));
     if (gamePreset) {
       setCriteria(gamePreset.criteria);
@@ -382,12 +395,30 @@ export default function App() {
         : scope === 'careers'
           ? 'GamesMap direct career/job pages'
           : 'All Germany GamesMap websites';
+
+    if (autoScan && scanState === 'idle' && urls.length > 0) {
+      setErrorBanner(null);
+      setScanResults([]);
+      setScanProgress({ completed: 0, total: urls.length });
+      scanNextIndexRef.current = 0;
+      setStatusMessage(
+        `Scanning ${urls.length} URLs (${label}) from gamesmap.de/en...`
+      );
+      await runWebsiteScanLoop(urls, 0, gamePreset?.criteria);
+      return;
+    }
+
     setStatusMessage(
       `Loaded ${urls.length} URLs (${label}) from gamesmap.de/en. Ready to scan for open jobs.`
     );
   };
 
-  const runWebsiteScanLoop = async (urls: string[], startIndex: number) => {
+  const runWebsiteScanLoop = async (
+    urls: string[],
+    startIndex: number,
+    overrideCriteria?: SearchCriteria
+  ) => {
+    const activeCriteria = overrideCriteria ?? criteria;
     const BATCH_SIZE = 5;
     scanStopRef.current = false;
     scanPauseRef.current = false;
@@ -417,7 +448,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             urls: batch,
-            criteria,
+            criteria: activeCriteria,
             useGoogleFallbackForBlocked: useGoogleFallback,
           }),
         });
@@ -871,6 +902,22 @@ export default function App() {
                           {pack.label}
                         </button>
                       ))}
+                      <button
+                        type="button"
+                        disabled={isLoadingGamesMap}
+                        onClick={() => handleLoadGamesMapScope('berlin')}
+                        className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {`GamesMap Berlin (${gamesMapData?.berlinCount ?? 335})`}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isLoadingGamesMap}
+                        onClick={() => handleLoadGamesMapScope('all')}
+                        className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {`GamesMap DE (${(gamesMapData?.withWebsitesCount ?? 1744).toLocaleString()})`}
+                      </button>
                     </div>
                     <button
                       type="button"
@@ -959,15 +1006,15 @@ export default function App() {
                       ))}
                     </div>
 
-                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-slate-800">
                           GamesMap.de Live Directory
                         </span>
                         <span className="text-[11px] text-slate-500 tabular-nums">
                           {gamesMapData
-                            ? `${gamesMapData.withWebsitesCount} sites · ${gamesMapData.withCareerUrlCount} job pages`
-                            : '1,800+ DE companies'}
+                            ? `${gamesMapData.withWebsitesCount.toLocaleString()} sites · ${gamesMapData.withCareerUrlCount} job pages`
+                            : '1,744 sites · 325 job pages'}
                         </span>
                       </div>
                       <div className="flex flex-wrap gap-1.5">
@@ -979,7 +1026,7 @@ export default function App() {
                         >
                           {isLoadingGamesMap
                             ? 'Loading...'
-                            : `Berlin (${gamesMapData?.berlinCount ?? 334})`}
+                            : `Berlin (${gamesMapData?.berlinCount ?? 335})`}
                         </button>
                         <button
                           type="button"
@@ -987,7 +1034,7 @@ export default function App() {
                           onClick={() => handleLoadGamesMapScope('careers')}
                           className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
                         >
-                          {`Direct Job Pages (${gamesMapData?.withCareerUrlCount ?? 326})`}
+                          {`Direct Job Pages (${gamesMapData?.withCareerUrlCount ?? 325})`}
                         </button>
                         <button
                           type="button"
@@ -995,7 +1042,7 @@ export default function App() {
                           onClick={() => handleLoadGamesMapScope('all')}
                           className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
                         >
-                          {`All Germany (${gamesMapData?.withWebsitesCount ?? '1,743'})`}
+                          {`Load All (${(gamesMapData?.withWebsitesCount ?? 1744).toLocaleString()})`}
                         </button>
                         <button
                           type="button"
@@ -1006,6 +1053,15 @@ export default function App() {
                           Export Directory (.xlsx)
                         </button>
                       </div>
+                      <button
+                        type="button"
+                        disabled={isLoadingGamesMap || scanState !== 'idle'}
+                        onClick={() => handleLoadGamesMapScope('all', true)}
+                        className="w-full px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:cursor-not-allowed rounded-md transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Globe className="w-3.5 h-3.5" />
+                        {`Scan All ${(gamesMapData?.withWebsitesCount ?? 1744).toLocaleString()} GamesMap.de Companies`}
+                      </button>
                     </div>
 
                     <textarea
@@ -1347,7 +1403,7 @@ export default function App() {
                   </h2>
                   <p className="mt-2 text-sm text-slate-600 leading-relaxed">
                     {jobs.length === 0
-                      ? 'Run a live Google Search or scan our built-in 100 warehouse portals and ~200 game dev & tech company career pages. Every match populates this sheet for one-click Excel or CSV export.'
+                      ? 'Run a live Google Search or scan our built-in 100 warehouse portals, ~200 game dev & tech career pages, or all 1,744 GamesMap.de companies. Every match populates this sheet for Excel or CSV export.'
                       : 'Clear or adjust the search box or source filter above to view all collected jobs.'}
                   </p>
                   {jobs.length === 0 && (
@@ -1375,30 +1431,23 @@ export default function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          const gamePreset = SEARCH_PRESETS.find((p) =>
-                            p.label.includes('Game Dev')
-                          );
-                          const gamePack = SITE_DIRECTORY_PACKS.find(
-                            (p) => p.id === 'gamedev_tech_200'
-                          );
-                          if (gamePreset) setCriteria(gamePreset.criteria);
-                          if (gamePack) {
-                            setWebsitesText(gamePack.urls.join('\n'));
-                            setDiscoveryMode('websites');
-                            setScanProgress({ completed: 0, total: gamePack.urls.length });
-                            setScanResults([]);
-                            scanNextIndexRef.current = 0;
-                            runWebsiteScanLoop(gamePack.urls, 0);
-                          }
-                        }}
-                        disabled={scanState !== 'idle'}
-                        className="px-4 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
+                        onClick={() => handleLoadGamesMapScope('all', true)}
+                        disabled={isLoadingGamesMap || scanState !== 'idle'}
+                        className="px-4 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
                       >
                         <Globe className="w-3.5 h-3.5" />
-                        Scan Game Dev & Tech (
-                        {SITE_DIRECTORY_PACKS.find((p) => p.id === 'gamedev_tech_200')?.urls.length ?? 191}
-                        )
+                        {isLoadingGamesMap
+                          ? 'Loading GamesMap.de...'
+                          : `Scan GamesMap.de (${(gamesMapData?.withWebsitesCount ?? 1744).toLocaleString()} Companies)`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleLoadGamesMapScope('export')}
+                        disabled={isLoadingGamesMap}
+                        className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                        Download GamesMap.de (.xlsx)
                       </button>
                     </div>
                   )}
