@@ -13,6 +13,18 @@ export function formatWhereToApply(job: JobListing): string {
   return email || link || job.website;
 }
 
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
 export function downloadJobsCsv(jobs: JobListing[]): void {
   const headers = [
     'Company Name',
@@ -40,30 +52,21 @@ export function downloadJobsCsv(jobs: JobListing[]): void {
     ].join(',')
   );
 
-  // UTF-8 BOM ensures Excel opens German characters (ä, ö, ü, ß) cleanly
   const csvContent = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   triggerBlobDownload(blob, `scoutsheet-jobs-${new Date().toISOString().slice(0, 10)}.csv`);
 }
 
-function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+function cleanCellText(value: string): string {
+  const cleaned = (value || '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uD800-\uDFFF]/g, ' ')
+    .replace(/\r?\n/g, ' ')
+    .trim();
+  return /^[=+\-@\t\r]/.test(cleaned) ? `'${cleaned}` : cleaned;
 }
 
-// --- Pure-browser zero-dependency OpenXML (.xlsx) fallback ---
 function escapeXml(value: string): string {
-  const cleaned = (value || '')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, ' ')
-    .trim();
-  const safe = /^[=+\-@\t\r]/.test(cleaned) ? `'${cleaned}` : cleaned;
-  return safe
+  return value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -113,6 +116,9 @@ function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
   return out;
 }
 
+const VALID_DOS_TIME = 0x0000;
+const VALID_DOS_DATE = 0x5c21;
+
 function createStoredZip(files: Array<{ name: string; content: string }>): Blob {
   const encoder = new TextEncoder();
   const localParts: Uint8Array[] = [];
@@ -129,9 +135,9 @@ function createStoredZip(files: Array<{ name: string; content: string }>): Blob 
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0x0800, true);
-    lv.setUint16(8, 0, true); // stored (uncompressed, valid OpenXML ZIP)
-    lv.setUint16(10, 0, true);
-    lv.setUint16(12, 0, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint16(10, VALID_DOS_TIME, true);
+    lv.setUint16(12, VALID_DOS_DATE, true);
     lv.setUint32(14, crc, true);
     lv.setUint32(18, data.length, true);
     lv.setUint32(22, data.length, true);
@@ -148,8 +154,8 @@ function createStoredZip(files: Array<{ name: string; content: string }>): Blob 
     cv.setUint16(6, 20, true);
     cv.setUint16(8, 0x0800, true);
     cv.setUint16(10, 0, true);
-    cv.setUint16(12, 0, true);
-    cv.setUint16(14, 0, true);
+    cv.setUint16(12, VALID_DOS_TIME, true);
+    cv.setUint16(14, VALID_DOS_DATE, true);
     cv.setUint32(16, crc, true);
     cv.setUint32(20, data.length, true);
     cv.setUint32(24, data.length, true);
@@ -186,7 +192,7 @@ function createStoredZip(files: Array<{ name: string; content: string }>): Blob 
   });
 }
 
-function buildClientXlsxBlob(jobs: JobListing[]): Blob {
+export function buildClientXlsxBlob(jobs: JobListing[]): Blob {
   const headers = [
     'Company Name',
     'Website',
@@ -202,17 +208,31 @@ function buildClientXlsxBlob(jobs: JobListing[]): Blob {
   const rows: string[][] = [
     headers,
     ...jobs.map((job) => [
-      job.companyName || '',
-      job.website || '',
-      job.jobName || '',
-      job.applyEmail || '',
-      job.applyLink || '',
-      formatWhereToApply(job),
-      job.location || '',
-      job.languageFit || '',
-      job.jobDetails || '',
+      cleanCellText(job.companyName || ''),
+      cleanCellText(job.website || ''),
+      cleanCellText(job.jobName || ''),
+      cleanCellText(job.applyEmail || ''),
+      cleanCellText(job.applyLink || ''),
+      cleanCellText(formatWhereToApply(job)),
+      cleanCellText(job.location || ''),
+      cleanCellText(job.languageFit || ''),
+      cleanCellText(job.jobDetails || ''),
     ]),
   ];
+
+  const sharedStrings: string[] = [];
+  const sharedIndex = new Map<string, number>();
+  let totalRefs = 0;
+
+  const intern = (val: string): number => {
+    totalRefs += 1;
+    const hit = sharedIndex.get(val);
+    if (hit !== undefined) return hit;
+    const idx = sharedStrings.length;
+    sharedStrings.push(val);
+    sharedIndex.set(val, idx);
+    return idx;
+  };
 
   const widths = [24, 28, 34, 28, 42, 46, 20, 22, 58];
   const colsXml = widths
@@ -224,62 +244,79 @@ function buildClientXlsxBlob(jobs: JobListing[]): Blob {
       const rNum = rowIdx + 1;
       const styleId = rowIdx === 0 ? '1' : '2';
       const cellsXml = cells
-        .map(
-          (val, colIdx) =>
-            `<c r="${colLetters(colIdx)}${rNum}" t="inlineStr" s="${styleId}"><is><t xml:space="preserve">${escapeXml(val)}</t></is></c>`
-        )
+        .map((val, colIdx) => {
+          const sIdx = intern(val);
+          return `<c r="${colLetters(colIdx)}${rNum}" t="s" s="${styleId}"><v>${sIdx}</v></c>`;
+        })
         .join('');
-      return `<row r="${rNum}" ht="${rowIdx === 0 ? 24 : 36}" customHeight="1">${cellsXml}</row>`;
+      const rowAttrs = rowIdx === 0 ? `r="1" ht="24" customHeight="1"` : `r="${rNum}"`;
+      return `<row ${rowAttrs}>${cellsXml}</row>`;
     })
     .join('');
+
+  const lastRow = Math.max(1, rows.length);
+
+  const sharedStringsXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${totalRefs}" uniqueCount="${sharedStrings.length}">` +
+    sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`).join('') +
+    `</sst>`;
 
   const sheetXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+    `<dimension ref="A1:I${lastRow}"/>` +
     `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` +
+    `<sheetFormatPr defaultRowHeight="15"/>` +
     `<cols>${colsXml}</cols>` +
     `<sheetData>${sheetRowsXml}</sheetData>` +
+    `<autoFilter ref="A1:I${lastRow}"/>` +
     `</worksheet>`;
 
   const stylesXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
     `<fonts count="2">` +
-    `<font><sz val="10"/><name val="Calibri"/><color rgb="FF0F172A"/></font>` +
-    `<font><b/><sz val="10"/><name val="Calibri"/><color rgb="FFFFFFFF"/></font>` +
+    `<font><sz val="11"/><name val="Calibri"/><color rgb="FF0F172A"/></font>` +
+    `<font><b/><sz val="11"/><name val="Calibri"/><color rgb="FFFFFFFF"/></font>` +
     `</fonts>` +
     `<fills count="3">` +
     `<fill><patternFill patternType="none"/></fill>` +
     `<fill><patternFill patternType="gray125"/></fill>` +
     `<fill><patternFill patternType="solid"><fgColor rgb="FF0F172A"/></patternFill></fill>` +
     `</fills>` +
-    `<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>` +
-    `<border><bottom style="thin"><color rgb="FFE2E8F0"/></bottom></border></borders>` +
+    `<borders count="2">` +
+    `<border><left/><right/><top/><bottom/><diagonal/></border>` +
+    `<border><left/><right/><top/><bottom style="thin"><color rgb="FFE2E8F0"/></bottom><diagonal/></border>` +
+    `</borders>` +
     `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
     `<cellXfs count="3">` +
     `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
-    `<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>` +
+    `<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center" horizontal="left"/></xf>` +
     `<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>` +
-    `</cellXfs></styleSheet>`;
+    `</cellXfs>` +
+    `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>` +
+    `</styleSheet>`;
 
   return createStoredZip([
     {
       name: '[Content_Types].xml',
       content:
         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-        `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-        `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+        `<Types xmlns="http://schemas.openxmlformats.org/package/content-types">` +
+        `<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.relationships+xml"/>` +
         `<Default Extension="xml" ContentType="application/xml"/>` +
         `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
         `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
         `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+        `<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>` +
         `</Types>`,
     },
     {
       name: '_rels/.rels',
       content:
         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/relationships">` +
         `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
         `</Relationships>`,
     },
@@ -287,19 +324,21 @@ function buildClientXlsxBlob(jobs: JobListing[]): Blob {
       name: 'xl/workbook.xml',
       content:
         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-        `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+        `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/relationships">` +
         `<sheets><sheet name="Jobs" sheetId="1" r:id="rId1"/></sheets></workbook>`,
     },
     {
       name: 'xl/_rels/workbook.xml.rels',
       content:
         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/relationships">` +
         `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
         `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
+        `<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>` +
         `</Relationships>`,
     },
     { name: 'xl/styles.xml', content: stylesXml },
+    { name: 'xl/sharedStrings.xml', content: sharedStringsXml },
     { name: 'xl/worksheets/sheet1.xml', content: sheetXml },
   ]);
 }
@@ -322,15 +361,22 @@ export async function downloadJobsXlsx(jobs: JobListing[]): Promise<void> {
       response.ok &&
       (contentType.includes('spreadsheetml') || contentType.includes('octet-stream'))
     ) {
-      const blob = await response.blob();
-      triggerBlobDownload(blob, filename);
-      return;
+      const buf = await response.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      if (bytes.length > 500 && bytes[0] === 0x50 && bytes[1] === 0x4b) {
+        triggerBlobDownload(
+          new Blob([bytes], {
+            type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          }),
+          filename
+        );
+        return;
+      }
     }
   } catch {
     // Fall back to direct client-side OpenXML generation below
   }
 
-  // Always succeed with local OpenXML .xlsx generation if the backend export hit an auth redirect or static host
   const fallbackBlob = buildClientXlsxBlob(jobs);
   triggerBlobDownload(fallbackBlob, filename);
 }

@@ -17,6 +17,9 @@ interface ZipEntry {
   data: Buffer;
 }
 
+const VALID_DOS_TIME = 0x0000;
+const VALID_DOS_DATE = 0x5c21; // 2026-01-01
+
 function createZipBuffer(entries: ZipEntry[]): Buffer {
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];
@@ -29,11 +32,11 @@ function createZipBuffer(entries: ZipEntry[]): Buffer {
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
-    localHeader.writeUInt16LE(20, 4); // version needed
-    localHeader.writeUInt16LE(0x0800, 6); // UTF-8 flag
-    localHeader.writeUInt16LE(8, 8); // deflate
-    localHeader.writeUInt16LE(0, 10);
-    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(8, 8);
+    localHeader.writeUInt16LE(VALID_DOS_TIME, 10);
+    localHeader.writeUInt16LE(VALID_DOS_DATE, 12);
     localHeader.writeUInt32LE(crc, 14);
     localHeader.writeUInt32LE(compressed.length, 18);
     localHeader.writeUInt32LE(entry.data.length, 22);
@@ -48,8 +51,8 @@ function createZipBuffer(entries: ZipEntry[]): Buffer {
     centralHeader.writeUInt16LE(20, 6);
     centralHeader.writeUInt16LE(0x0800, 8);
     centralHeader.writeUInt16LE(8, 10);
-    centralHeader.writeUInt16LE(0, 12);
-    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt16LE(VALID_DOS_TIME, 12);
+    centralHeader.writeUInt16LE(VALID_DOS_DATE, 14);
     centralHeader.writeUInt32LE(crc, 16);
     centralHeader.writeUInt32LE(compressed.length, 20);
     centralHeader.writeUInt32LE(entry.data.length, 24);
@@ -90,7 +93,7 @@ function escapeXml(value: string): string {
 
 function sanitizeSheetCell(value: string): string {
   const str = (value || '')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uD800-\uDFFF]/g, '')
     .replace(/\r?\n/g, ' ')
     .trim();
   if (/^[=+\-@\t\r]/.test(str)) {
@@ -135,18 +138,31 @@ export function buildJobsXlsxBuffer(jobs: JobListing[]): Buffer {
     { header: 'Job Details', width: 58 },
   ];
 
+  const sharedStrings: string[] = [];
+  const sharedStringIndex = new Map<string, number>();
+  let totalStringRefs = 0;
+
+  const internString = (text: string): number => {
+    totalStringRefs += 1;
+    const existing = sharedStringIndex.get(text);
+    if (existing !== undefined) return existing;
+    const idx = sharedStrings.length;
+    sharedStrings.push(text);
+    sharedStringIndex.set(text, idx);
+    return idx;
+  };
+
   const rowsXml: string[] = [];
 
-  // Row 1: Styled Header (style s="1")
   const headerCells = columns
     .map((col, idx) => {
       const ref = `${colLetter(idx)}1`;
-      return `<c r="${ref}" t="inlineStr" s="1"><is><t>${escapeXml(col.header)}</t></is></c>`;
+      const sIdx = internString(col.header);
+      return `<c r="${ref}" t="s" s="1"><v>${sIdx}</v></c>`;
     })
     .join('');
   rowsXml.push(`<row r="1" ht="24" customHeight="1">${headerCells}</row>`);
 
-  // Data rows (style s="2" for wrapped body text, s="3" for blue link text)
   jobs.forEach((job, jobIdx) => {
     const rowNum = jobIdx + 2;
     const safeWebsite = sanitizeHttpLink(job.website || '');
@@ -174,7 +190,8 @@ export function buildJobsXlsxBuffer(jobs: JobListing[]): Buffer {
       .map((val, colIdx) => {
         const ref = `${colLetter(colIdx)}${rowNum}`;
         const styleIdx = (colIdx === 1 || colIdx === 4) && sanitizeHttpLink(val) ? '3' : '2';
-        return `<c r="${ref}" t="inlineStr" s="${styleIdx}"><is><t>${escapeXml(val)}</t></is></c>`;
+        const sIdx = internString(val);
+        return `<c r="${ref}" t="s" s="${styleIdx}"><v>${sIdx}</v></c>`;
       })
       .join('');
 
@@ -190,13 +207,20 @@ export function buildJobsXlsxBuffer(jobs: JobListing[]): Buffer {
 
   const lastRow = Math.max(1, jobs.length + 1);
 
+  const sharedStringsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${totalStringRefs}" uniqueCount="${sharedStrings.length}">
+${sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`).join('')}
+</sst>`;
+
   const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:I${lastRow}"/>
   <sheetViews>
     <sheetView workbookViewId="0">
       <pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>
     </sheetView>
   </sheetViews>
+  <sheetFormatPr defaultRowHeight="15"/>
   <cols>${colsXml}</cols>
   <sheetData>${rowsXml.join('')}</sheetData>
   <autoFilter ref="A1:I${lastRow}"/>
@@ -226,6 +250,9 @@ export function buildJobsXlsxBuffer(jobs: JobListing[]): Buffer {
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
     <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
   </cellXfs>
+  <cellStyles count="1">
+    <cellStyle name="Normal" xfId="0" builtinId="0"/>
+  </cellStyles>
 </styleSheet>`;
 
   const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -239,6 +266,7 @@ export function buildJobsXlsxBuffer(jobs: JobListing[]): Buffer {
 <Relationships xmlns="http://schemas.openxmlformats.org/package/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
 </Relationships>`;
 
   const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -253,6 +281,7 @@ export function buildJobsXlsxBuffer(jobs: JobListing[]): Buffer {
   <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
   <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
   <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
 </Types>`;
 
   return createZipBuffer([
@@ -261,6 +290,7 @@ export function buildJobsXlsxBuffer(jobs: JobListing[]): Buffer {
     { name: 'xl/workbook.xml', data: Buffer.from(workbookXml, 'utf8') },
     { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(workbookRelsXml, 'utf8') },
     { name: 'xl/styles.xml', data: Buffer.from(stylesXml, 'utf8') },
+    { name: 'xl/sharedStrings.xml', data: Buffer.from(sharedStringsXml, 'utf8') },
     { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(sheetXml, 'utf8') },
   ]);
 }
