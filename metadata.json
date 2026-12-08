@@ -1,0 +1,6 @@
+{
+  "name": "ScoutSheet",
+  "description": "Search Google and scan up to 100+ company career websites for targeted jobs, then export results to an Excel or CSV sheet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

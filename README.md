@@ -1,11 +1,34 @@
-<div align="center">
+# ScoutSheet — Job Search & Multi-Site Sheet Builder
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+ScoutSheet lets you search Google and scan 100+ company career websites for targeted jobs (for example, student-friendly English or German A2 warehouse roles in Berlin), inspect every match in an interactive table, and download the results as a formatted Excel (`.xlsx`) or CSV (`.csv`) spreadsheet.
 
-  <h1>Built with AI Studio</h2>
+## Features
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- **Google Search Job Discovery**: Uses server-side Gemini Google Search grounding to find active job postings matching your keywords, location, and language/student profile.
+- **100+ Website Batch Scanner**: Paste or import a `.txt` / `.csv` list of up to 100+ company websites or career pages. Automatically discovers `/careers` or `/karriere` subpages, extracts `mailto:` emails, `JobPosting` JSON-LD, and application links, with optional Google site-index fallback for blocked or JavaScript-rendered pages.
+- **One-Click Sheet Export (`.xlsx` & `.csv`)**: Exports `Company Name`, `Website`, `Job Name`, `Apply Email`, `Apply Link`, `Where to Apply (Email / Link)`, `Location`, `Language & Student Fit`, and `Job Details`.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Quick Start
 
-</div>
+1. **Install dependencies**
+   ```bash
+   npm install
+   ```
+
+2. **Configure environment variables**
+   ```bash
+   cp .env.example .env
+   ```
+   Set `GEMINI_API_KEY` inside `.env`.
+
+3. **Run in development**
+   ```bash
+   npm run dev
+   ```
+   Open [http://localhost:3000](http://localhost:3000).
+
+4. **Build and run for production**
+   ```bash
+   npm run build
+   npm start
+   ```
