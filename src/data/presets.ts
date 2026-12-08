@@ -313,6 +313,14 @@ export const BERLIN_TECH_95_SITES: string[] = [
   'https://www.capgemini.com/de-de/karriere/',
 ];
 
+const ALL_GAMEDEV_TECH = Array.from(
+  new Set([...GAMEDEV_STUDIOS_105_SITES, ...BERLIN_TECH_95_SITES])
+);
+
+const ALL_COMBINED_SITES = Array.from(
+  new Set([...WAREHOUSE_100_SITES, ...ALL_GAMEDEV_TECH])
+);
+
 export const SITE_DIRECTORY_PACKS: Array<{
   id: string;
   label: string;
@@ -321,27 +329,33 @@ export const SITE_DIRECTORY_PACKS: Array<{
 }> = [
   {
     id: 'warehouse_100',
-    label: '100 Berlin Warehouse Sites',
-    description: 'Student jobs, English/A2 portals, staffing agencies, logistics & fulfillment hubs.',
+    label: `Warehouse (${WAREHOUSE_100_SITES.length})`,
+    description: '100 Berlin warehouse, student shift, English/A2 portal & logistics URLs.',
     urls: WAREHOUSE_100_SITES,
   },
   {
     id: 'gamedev_105',
-    label: '105 Game Dev Studios & Boards',
+    label: `Game Studios (${GAMEDEV_STUDIOS_105_SITES.length})`,
     description: 'Berlin & German game studios plus dedicated gaming job boards.',
     urls: GAMEDEV_STUDIOS_105_SITES,
   },
   {
+    id: 'gamedev_tech_200',
+    label: `Game Dev + Tech (${ALL_GAMEDEV_TECH.length})`,
+    description: 'Full 200-company Game Dev studios & Berlin Tech directory (deduplicated).',
+    urls: ALL_GAMEDEV_TECH,
+  },
+  {
     id: 'tech_95',
-    label: '95 Berlin Tech & Engineering',
-    description: 'Berlin scale-ups, tech unicorns, and major engineering offices.',
+    label: `Tech Only (${BERLIN_TECH_95_SITES.length})`,
+    description: 'Berlin tech unicorns, scale-ups, and major engineering offices.',
     urls: BERLIN_TECH_95_SITES,
   },
   {
-    id: 'gamedev_tech_200',
-    label: 'All 200 Game Dev + Tech',
-    description: 'Combined game studio and tech company career directory.',
-    urls: Array.from(new Set([...GAMEDEV_STUDIOS_105_SITES, ...BERLIN_TECH_95_SITES])),
+    id: 'all_combined',
+    label: `All Combined (${ALL_COMBINED_SITES.length})`,
+    description: 'Every warehouse, game studio, and tech company URL combined.',
+    urls: ALL_COMBINED_SITES,
   },
 ];
 

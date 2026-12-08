@@ -599,7 +599,7 @@ export default function App() {
                       onClick={() => {
                         setCriteria(preset.criteria);
                         const packId = preset.label.includes('Game Dev')
-                          ? 'gamedev_105'
+                          ? 'gamedev_tech_200'
                           : preset.label.includes('Tech')
                             ? 'tech_95'
                             : 'warehouse_100';
@@ -741,9 +741,27 @@ export default function App() {
                 {discoveryMode === 'google' ? (
                   <div className="mt-4 space-y-3.5">
                     <p className="text-xs text-slate-600 leading-relaxed">
-                      Searches Google across Berlin job boards and employer career pages for roles
-                      matching your keywords, location, and student/language profile.
+                      Searches Google across Berlin job boards and prioritizes your active{' '}
+                      <span className="font-semibold text-slate-800 tabular-nums">
+                        {parsedWebsites.length}
+                      </span>{' '}
+                      loaded company sites. Switch directory pack below:
                     </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {SITE_DIRECTORY_PACKS.map((pack) => (
+                        <button
+                          key={pack.id}
+                          type="button"
+                          onClick={() => {
+                            setWebsitesText(pack.urls.join('\n'));
+                            setStatusMessage(`Loaded ${pack.urls.length} sites (${pack.label}).`);
+                          }}
+                          className="px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-md transition-colors whitespace-nowrap shrink-0"
+                        >
+                          {pack.label}
+                        </button>
+                      ))}
+                    </div>
                     <button
                       type="button"
                       onClick={handleRunGoogleSearch}
@@ -1112,7 +1130,34 @@ export default function App() {
                         className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
                       >
                         <Globe className="w-3.5 h-3.5" />
-                        Scan {parsedWebsites.length} Starter Websites
+                        Scan Loaded Sites ({parsedWebsites.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const gamePreset = SEARCH_PRESETS.find((p) =>
+                            p.label.includes('Game Dev')
+                          );
+                          const gamePack = SITE_DIRECTORY_PACKS.find(
+                            (p) => p.id === 'gamedev_tech_200'
+                          );
+                          if (gamePreset) setCriteria(gamePreset.criteria);
+                          if (gamePack) {
+                            setWebsitesText(gamePack.urls.join('\n'));
+                            setDiscoveryMode('websites');
+                            setScanProgress({ completed: 0, total: gamePack.urls.length });
+                            setScanResults([]);
+                            scanNextIndexRef.current = 0;
+                            runWebsiteScanLoop(gamePack.urls, 0);
+                          }
+                        }}
+                        disabled={scanState !== 'idle'}
+                        className="px-4 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
+                      >
+                        <Globe className="w-3.5 h-3.5" />
+                        Scan Game Dev & Tech (
+                        {SITE_DIRECTORY_PACKS.find((p) => p.id === 'gamedev_tech_200')?.urls.length ?? 191}
+                        )
                       </button>
                     </div>
                   )}
