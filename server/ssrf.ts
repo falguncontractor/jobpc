@@ -125,7 +125,7 @@ export async function safeFetchHtml(
     const response = await fetch(currentUrl.toString(), {
       method: 'GET',
       redirect: 'manual',
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(7000),
       headers: {
         'User-Agent':
           'Mozilla/5.0 (compatible; ScoutSheetBot/1.0; +https://github.com/scoutsheet)',

@@ -20,6 +20,29 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+async function callWithRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransient =
+        msg.includes('503') ||
+        msg.includes('UNAVAILABLE') ||
+        msg.includes('429') ||
+        msg.includes('RESOURCE_EXHAUSTED') ||
+        msg.includes('high demand');
+      if (!isTransient || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1100));
+    }
+  }
+  throw lastError;
+}
+
 function sanitizeHttpUrl(url: string | undefined, fallback = ''): string {
   if (!url) return fallback;
   const trimmed = url.trim();
@@ -145,7 +168,8 @@ function mapRawJobs(
 }
 
 export async function searchJobsWithGoogle(
-  criteria: SearchCriteria
+  criteria: SearchCriteria,
+  siteHints: string[] = []
 ): Promise<{ jobs: JobListing[]; groundingSources: GroundingSource[] }> {
   const ai = getAiClient();
 
@@ -158,6 +182,23 @@ export async function searchJobsWithGoogle(
           ? 'Focus on full-time roles.'
           : 'Include part-time, student/Werkstudent, Minijob, and entry-level full-time roles.';
 
+  const hostHints = Array.from(
+    new Set(
+      siteHints
+        .map((raw) => {
+          try {
+            return new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`).hostname.replace(
+              /^www\./,
+              ''
+            );
+          } catch {
+            return '';
+          }
+        })
+        .filter(Boolean)
+    )
+  ).slice(0, 60);
+
   const searchPrompt = [
     `Search Google for active, real job openings matching:`,
     `- Keywords: ${criteria.keywords}`,
@@ -165,22 +206,26 @@ export async function searchJobsWithGoogle(
     `- Candidate Profile & Requirements: ${criteria.candidateProfile}`,
     `- Employment Type Preference: ${jobTypePrompt}`,
     ``,
-    `Look across major German & Berlin job portals (e.g., Arbeitsagentur, Stepstone, Indeed, Stellenwerk Berlin, Join, BerlinStartupJobs, LinkedIn) AND direct logistics/warehouse company career pages (such as Amazon, DHL, Zalando, Picnic, Flink, HelloFresh, Zenfulfillment, Rhenus, Kühne+Nagel, DB Schenker, Hermes, Arvato, IKEA, Lieferando).`,
+    hostHints.length > 0
+      ? `Prioritize searching across these target company career domains & job portals (plus other relevant German/Berlin portals): ${hostHints.join(', ')}`
+      : `Look across major German & Berlin job portals (e.g., Arbeitsagentur, Stepstone, Indeed, EnglishJobs, Zenjob, Games-Career, GameJobs.co, BerlinStartupJobs, LinkedIn) AND direct employer career pages matching the keywords.`,
     `Find 10 to 15 specific, distinct job openings. For every opening found, include:`,
     `- Company name and company website`,
     `- Exact job title`,
     `- Direct application link or job posting URL`,
     `- Recruiting/application email address if publicly listed on the posting`,
-    `- Specific Berlin district/location, language level needed (e.g. English OK, German A2, no German required), and practical job details (shift, pay/hourly rate if mentioned, student suitability).`,
+    `- Specific city/district, language level needed (e.g. English OK, German A2, no German required), and practical job details (shift, contract type, pay if mentioned, student/junior suitability).`,
   ].join('\n');
 
-  const groundedResponse = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: searchPrompt,
-    config: {
-      tools: [{ googleSearch: {} }],
-    },
-  });
+  const groundedResponse = await callWithRetry(() =>
+    ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: searchPrompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+      },
+    })
+  );
 
   const groundedText = groundedResponse.text || '';
   const chunks = groundedResponse.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
@@ -215,14 +260,16 @@ export async function searchJobsWithGoogle(
     groundingSources.map((s) => `- ${s.title}: ${s.uri}`).join('\n') || 'None',
   ].join('\n');
 
-  const structuredResponse = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: normalizePrompt,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: JOB_ARRAY_SCHEMA,
-    },
-  });
+  const structuredResponse = await callWithRetry(() =>
+    ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: normalizePrompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: JOB_ARRAY_SCHEMA,
+      },
+    })
+  );
 
   const rawJson = (structuredResponse.text ?? '[]').trim();
   let parsed: RawExtractedJob[] = [];
@@ -282,14 +329,16 @@ export async function extractJobsFromScrapedPage(
     `- For applyEmail, only use a real email from Discovered Emails or page text if it is for recruiting/applications; otherwise "".`,
   ].join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: JOB_ARRAY_SCHEMA,
-    },
-  });
+  const response = await callWithRetry(() =>
+    ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: JOB_ARRAY_SCHEMA,
+      },
+    })
+  );
 
   const rawJson = (response.text ?? '[]').trim();
   let parsed: RawExtractedJob[] = [];
@@ -328,13 +377,15 @@ export async function fallbackSiteGoogleSearch(
     `List up to 5 real, currently active matching jobs at this company with job title, apply URL, any public recruiting email, location, language fit, and brief job details. If none exist, say NO_JOBS_FOUND.`,
   ].join('\n');
 
-  const grounded = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      tools: [{ googleSearch: {} }],
-    },
-  });
+  const grounded = await callWithRetry(() =>
+    ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+      },
+    })
+  );
 
   const text = grounded.text || '';
   if (!text.trim() || text.includes('NO_JOBS_FOUND')) {
@@ -346,14 +397,16 @@ export async function fallbackSiteGoogleSearch(
     .map((c) => sanitizeHttpUrl(c.web?.uri))
     .filter((u): u is string => Boolean(u));
 
-  const structured = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: `Extract only genuine matching jobs from these search results for ${hostname} into JSON. If no matching jobs in ${criteria.location} were found, return [].\n\nResults:\n${text}\n\nURLs:\n${urls.join('\n')}`,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: JOB_ARRAY_SCHEMA,
-    },
-  });
+  const structured = await callWithRetry(() =>
+    ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: `Extract only genuine matching jobs from these search results for ${hostname} into JSON. If no matching jobs in ${criteria.location} were found, return [].\n\nResults:\n${text}\n\nURLs:\n${urls.join('\n')}`,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: JOB_ARRAY_SCHEMA,
+      },
+    })
+  );
 
   let parsed: RawExtractedJob[] = [];
   try {

@@ -62,8 +62,17 @@ export async function downloadJobsXlsx(jobs: JobListing[]): Promise<void> {
   });
 
   if (!response.ok) {
-    const err = await response.json().catch(() => ({ error: 'Export failed' }));
-    throw new Error(err.error || 'Failed to generate Excel sheet');
+    const raw = await response.text().catch(() => '');
+    let message = `Export failed (HTTP ${response.status})`;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed?.error) message = parsed.error;
+    } catch {
+      if (raw.trimStart().startsWith('<')) {
+        message = `Export endpoint returned HTML (HTTP ${response.status}). Make sure the backend server is running.`;
+      }
+    }
+    throw new Error(message);
   }
 
   const blob = await response.blob();

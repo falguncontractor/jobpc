@@ -18,9 +18,10 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { JobDetailDrawer } from './components/JobDetailDrawer';
 import {
-  BERLIN_WAREHOUSE_STARTER_SITES,
   DEFAULT_CRITERIA,
   SEARCH_PRESETS,
+  SITE_DIRECTORY_PACKS,
+  WAREHOUSE_100_SITES,
 } from './data/presets';
 import type {
   GroundingSource,
@@ -36,9 +37,26 @@ type SourceFilter = 'all' | 'google_search' | 'website_scan';
 
 const STORAGE_KEYS = {
   criteria: 'scoutsheet_criteria_v1',
-  websites: 'scoutsheet_websites_v1',
+  websites: 'scoutsheet_websites_v2',
   jobs: 'scoutsheet_jobs_v1',
 };
+
+async function parseJsonResponse<T>(response: Response): Promise<T> {
+  const rawText = await response.text();
+  const trimmed = rawText.trimStart();
+  if (trimmed.startsWith('<')) {
+    throw new Error(
+      `Server returned HTML instead of JSON (HTTP ${response.status}). Ensure the backend server is running and try again.`
+    );
+  }
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new Error(
+      `Invalid JSON response from server (HTTP ${response.status}). Please retry.`
+    );
+  }
+}
 
 function isSafeHttpUrl(url: string): boolean {
   try {
@@ -50,17 +68,43 @@ function isSafeHttpUrl(url: string): boolean {
 }
 
 function parseUrlList(raw: string): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+
+  const addCandidate = (candidate: string) => {
+    const cleaned = candidate.trim().replace(/[),.;]+$/, '');
+    if (!cleaned) return;
+    const normalized = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+    try {
+      const parsed = new URL(normalized);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      const key = parsed.toString().toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        unique.push(parsed.toString());
+      }
+    } catch {
+      // ignore non-URL tokens (e.g. markdown headings/labels)
+    }
+  };
+
+  // Extract explicit http(s) URLs first (supports Markdown links, CSV, and prose)
+  const explicitUrls = raw.match(/https?:\/\/[^\s"'<>)\]]+/gi) || [];
+  if (explicitUrls.length > 0) {
+    for (const url of explicitUrls) {
+      addCandidate(url);
+    }
+    return unique;
+  }
+
+  // Fallback for bare domain lists (e.g. example.com, careers.company.de)
   const parts = raw
     .split(/[\n,;]+/)
     .map((item) => item.trim())
     .filter(Boolean);
-  const seen = new Set<string>();
-  const unique: string[] = [];
   for (const part of parts) {
-    const normalized = /^https?:\/\//i.test(part) ? part : `https://${part}`;
-    if (!seen.has(normalized.toLowerCase())) {
-      seen.add(normalized.toLowerCase());
-      unique.push(normalized);
+    if (part.includes('.')) {
+      addCandidate(part);
     }
   }
   return unique;
@@ -107,9 +151,9 @@ export default function App() {
   const [websitesText, setWebsitesText] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.websites);
-      return saved ?? BERLIN_WAREHOUSE_STARTER_SITES.join('\n');
+      return saved ?? WAREHOUSE_100_SITES.join('\n');
     } catch {
-      return BERLIN_WAREHOUSE_STARTER_SITES.join('\n');
+      return WAREHOUSE_100_SITES.join('\n');
     }
   });
 
@@ -227,9 +271,13 @@ export default function App() {
       const response = await fetch('/api/search/google', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ criteria }),
+        body: JSON.stringify({ criteria, siteHints: parsedWebsites }),
       });
-      const data = await response.json();
+      const data = await parseJsonResponse<{
+        jobs?: JobListing[];
+        groundingSources?: GroundingSource[];
+        error?: string;
+      }>(response);
       if (!response.ok) {
         throw new Error(data.error || 'Google search failed');
       }
@@ -254,7 +302,7 @@ export default function App() {
   };
 
   const runWebsiteScanLoop = async (urls: string[], startIndex: number) => {
-    const BATCH_SIZE = 5;
+    const BATCH_SIZE = 3;
     scanStopRef.current = false;
     scanPauseRef.current = false;
     setScanState('running');
@@ -284,7 +332,11 @@ export default function App() {
             useGoogleFallbackForBlocked: useGoogleFallback,
           }),
         });
-        const data = await response.json();
+        const data = await parseJsonResponse<{
+          results?: SiteScanResult[];
+          jobs?: JobListing[];
+          error?: string;
+        }>(response);
         if (!response.ok) {
           throw new Error(data.error || 'Batch scan failed');
         }
@@ -544,7 +596,21 @@ export default function App() {
                     <button
                       key={preset.label}
                       type="button"
-                      onClick={() => setCriteria(preset.criteria)}
+                      onClick={() => {
+                        setCriteria(preset.criteria);
+                        const packId = preset.label.includes('Game Dev')
+                          ? 'gamedev_105'
+                          : preset.label.includes('Tech')
+                            ? 'tech_95'
+                            : 'warehouse_100';
+                        const pack = SITE_DIRECTORY_PACKS.find((p) => p.id === packId);
+                        if (pack) {
+                          setWebsitesText(pack.urls.join('\n'));
+                          setStatusMessage(
+                            `Switched profile to "${preset.label}" and loaded ${pack.urls.length} matching websites.`
+                          );
+                        }
+                      }}
                       className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 hover:text-slate-900 rounded-md transition-colors whitespace-nowrap shrink-0"
                     >
                       {preset.label}
@@ -727,22 +793,13 @@ export default function App() {
                         htmlFor="websites-textarea"
                         className="text-xs font-medium text-slate-700"
                       >
-                        Website URLs (up to 100+)
+                        Website URLs & Directories
                       </label>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setWebsitesText(BERLIN_WAREHOUSE_STARTER_SITES.join('\n'))
-                          }
-                          className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap"
-                        >
-                          Load 25 Berlin Sites
-                        </button>
+                      <div>
                         <input
                           ref={fileInputRef}
                           type="file"
-                          accept=".txt,.csv"
+                          accept=".txt,.csv,.md"
                           onChange={handleUploadWebsiteFile}
                           className="hidden"
                         />
@@ -752,9 +809,26 @@ export default function App() {
                           className="text-xs font-medium text-slate-600 hover:text-slate-900 flex items-center gap-1 whitespace-nowrap"
                         >
                           <Upload className="w-3 h-3" />
-                          Import File
+                          Import .txt / .csv / .md
                         </button>
                       </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {SITE_DIRECTORY_PACKS.map((pack) => (
+                        <button
+                          key={pack.id}
+                          type="button"
+                          title={pack.description}
+                          onClick={() => {
+                            setWebsitesText(pack.urls.join('\n'));
+                            setStatusMessage(`Loaded ${pack.urls.length} URLs (${pack.label}).`);
+                          }}
+                          className="px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-md transition-colors whitespace-nowrap shrink-0"
+                        >
+                          {pack.label}
+                        </button>
+                      ))}
                     </div>
 
                     <textarea
@@ -762,7 +836,7 @@ export default function App() {
                       rows={7}
                       value={websitesText}
                       onChange={(e) => setWebsitesText(e.target.value)}
-                      placeholder="Paste 100+ company websites or career URLs (one per line)..."
+                      placeholder="Paste 100+ company websites, career URLs, or Markdown directory links..."
                       className="w-full px-3 py-2 font-mono text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                     />
 

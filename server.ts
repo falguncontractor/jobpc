@@ -35,6 +35,12 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
       message: 'API rate limit reached (429). Please wait a few seconds and retry.',
     };
   }
+  if (raw.includes('503') || raw.includes('UNAVAILABLE')) {
+    return {
+      status: 503,
+      message: 'Gemini model is temporarily busy (503). Please retry in a few seconds.',
+    };
+  }
   return {
     status: 500,
     message: raw || 'Unexpected server error while processing request.',
@@ -95,7 +101,13 @@ app.get('/api/health', (_req, res) => {
 app.post('/api/search/google', async (req, res) => {
   try {
     const criteria = parseCriteria(req.body?.criteria);
-    const result = await searchJobsWithGoogle(criteria);
+    const rawHints: unknown[] = Array.isArray(req.body?.siteHints) ? req.body.siteHints : [];
+    const siteHints = rawHints
+      .filter((u): u is string => typeof u === 'string')
+      .map((u) => u.trim())
+      .filter(Boolean)
+      .slice(0, 200);
+    const result = await searchJobsWithGoogle(criteria, siteHints);
     res.json(result);
   } catch (err) {
     const formatted = formatGeminiError(err);
@@ -120,95 +132,104 @@ app.post('/api/search/scan-batch', async (req, res) => {
     const criteria = parseCriteria(req.body?.criteria);
     const useGoogleFallback = Boolean(req.body?.useGoogleFallbackForBlocked ?? true);
 
-    const results: SiteScanResult[] = await runWithConcurrency(urls, 4, async (url: string) => {
-      const scraped = await scrapeWebsiteForJobs(url);
+    const scrapedBatch = await runWithConcurrency(urls, 3, async (url: string) => ({
+      url,
+      scraped: await scrapeWebsiteForJobs(url),
+    }));
 
-      if (scraped.status === 'ok' && scraped.data) {
-        try {
-          let jobs = await extractJobsFromScrapedPage(scraped.data, criteria);
+    const results: SiteScanResult[] = await runWithConcurrency(
+      scrapedBatch,
+      1,
+      async ({ url, scraped }) => {
+        if (scraped.status === 'ok' && scraped.data) {
+          try {
+            let jobs = await extractJobsFromScrapedPage(scraped.data, criteria);
 
-          // If page looks like a client-side JS shell with little text and 0 extracted jobs, optionally fallback
-          if (
-            jobs.length === 0 &&
-            useGoogleFallback &&
-            scraped.data.textContent.length < 450
-          ) {
+            if (
+              jobs.length === 0 &&
+              useGoogleFallback &&
+              scraped.data.textContent.length < 450
+            ) {
+              const fallbackJobs = await fallbackSiteGoogleSearch(url, criteria);
+              if (fallbackJobs.length > 0) {
+                jobs = fallbackJobs;
+                return {
+                  url,
+                  status: 'ok',
+                  message: `Found ${jobs.length} via Google site index (JS-rendered page)`,
+                  jobsFound: jobs.length,
+                  jobs,
+                  careersPageChecked: scraped.data.careersPageChecked,
+                };
+              }
+            }
+
+            return {
+              url,
+              status: jobs.length > 0 ? 'ok' : 'no_jobs',
+              message:
+                jobs.length > 0
+                  ? `Extracted ${jobs.length} matching job${jobs.length === 1 ? '' : 's'}`
+                  : 'Scanned page — no matching openings found',
+              jobsFound: jobs.length,
+              jobs,
+              careersPageChecked: scraped.data.careersPageChecked,
+            };
+          } catch (err) {
+            const formatted = formatGeminiError(err);
+            return {
+              url,
+              status: 'error',
+              message: formatted.message,
+              jobsFound: 0,
+              jobs: [],
+            };
+          }
+        }
+
+        const isHttpPageError =
+          scraped.status === 'error' && scraped.message.startsWith('HTTP ');
+
+        if ((scraped.status === 'blocked' || isHttpPageError) && useGoogleFallback) {
+          try {
             const fallbackJobs = await fallbackSiteGoogleSearch(url, criteria);
             if (fallbackJobs.length > 0) {
-              jobs = fallbackJobs;
               return {
                 url,
                 status: 'ok',
-                message: `Found ${jobs.length} via Google site index (JS-rendered page)`,
-                jobsFound: jobs.length,
-                jobs,
-                careersPageChecked: scraped.data.careersPageChecked,
+                message: `Direct fetch returned ${scraped.message}; found ${fallbackJobs.length} via Google index`,
+                jobsFound: fallbackJobs.length,
+                jobs: fallbackJobs,
               };
             }
-          }
-
-          return {
-            url,
-            status: jobs.length > 0 ? 'ok' : 'no_jobs',
-            message:
-              jobs.length > 0
-                ? `Extracted ${jobs.length} matching job${jobs.length === 1 ? '' : 's'}`
-                : 'Scanned page — no matching openings found',
-            jobsFound: jobs.length,
-            jobs,
-            careersPageChecked: scraped.data.careersPageChecked,
-          };
-        } catch (err) {
-          const formatted = formatGeminiError(err);
-          return {
-            url,
-            status: 'error',
-            message: formatted.message,
-            jobsFound: 0,
-            jobs: [],
-          };
-        }
-      }
-
-      if (scraped.status === 'blocked' && useGoogleFallback) {
-        try {
-          const fallbackJobs = await fallbackSiteGoogleSearch(url, criteria);
-          if (fallbackJobs.length > 0) {
             return {
               url,
-              status: 'ok',
-              message: `Site blocked direct fetch; found ${fallbackJobs.length} via Google index`,
-              jobsFound: fallbackJobs.length,
-              jobs: fallbackJobs,
+              status: scraped.status === 'blocked' ? 'blocked' : 'no_jobs',
+              message: `${scraped.message} (checked Google site index: 0 matches)`,
+              jobsFound: 0,
+              jobs: [],
+            };
+          } catch (err) {
+            const formatted = formatGeminiError(err);
+            return {
+              url,
+              status: scraped.status === 'blocked' ? 'blocked' : 'error',
+              message: `${scraped.message}; fallback failed: ${formatted.message}`,
+              jobsFound: 0,
+              jobs: [],
             };
           }
-          return {
-            url,
-            status: 'blocked',
-            message: `${scraped.message} (checked Google site index: 0 matches)`,
-            jobsFound: 0,
-            jobs: [],
-          };
-        } catch (err) {
-          const formatted = formatGeminiError(err);
-          return {
-            url,
-            status: 'blocked',
-            message: `${scraped.message}; fallback failed: ${formatted.message}`,
-            jobsFound: 0,
-            jobs: [],
-          };
         }
-      }
 
-      return {
-        url,
-        status: scraped.status === 'blocked' ? 'blocked' : 'error',
-        message: scraped.message,
-        jobsFound: 0,
-        jobs: [],
-      };
-    });
+        return {
+          url,
+          status: scraped.status === 'blocked' ? 'blocked' : 'error',
+          message: scraped.message,
+          jobsFound: 0,
+          jobs: [],
+        };
+      }
+    );
 
     const jobs = results.flatMap((r) => r.jobs);
     res.json({ results, jobs });
@@ -244,6 +265,24 @@ app.post('/api/export/xlsx', (req, res) => {
 async function startServer() {
   const port = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';
+
+  // Ensure unmatched /api/* routes always return JSON rather than falling through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use(
+    '/api',
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  );
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
