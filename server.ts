@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -7,7 +8,10 @@ import {
   fallbackSiteGoogleSearch,
   searchJobsWithGoogle,
 } from './server/gemini.ts';
-import { scrapeWebsiteForJobs } from './server/scraper.ts';
+import {
+  extractSmartJobsFromScrapedPage,
+  scrapeWebsiteForJobs,
+} from './server/scraper.ts';
 import { buildJobsXlsxBuffer } from './server/xlsx.ts';
 import type { JobListing, SearchCriteria, SiteScanResult } from './src/types/job.ts';
 
@@ -22,11 +26,13 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
   if (raw.includes('GEMINI_API_KEY')) {
     return { status: 500, message: raw };
   }
+  // Never emit HTTP 403, 502, 503, or 504 on /api/* because the nginx proxy has
+  // proxy_intercept_errors on and replaces those codes with HTML pages.
   if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('403')) {
     return {
-      status: 403,
+      status: 401,
       message:
-        'Gemini API key error (403/invalid). Please check your GEMINI_API_KEY in Settings > Secrets or .env.',
+        'Gemini API key error (invalid or unauthorized). Please check your GEMINI_API_KEY in Settings > Secrets or .env.',
     };
   }
   if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
@@ -37,8 +43,8 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
   }
   if (raw.includes('503') || raw.includes('UNAVAILABLE')) {
     return {
-      status: 503,
-      message: 'Gemini model is temporarily busy (503). Please retry in a few seconds.',
+      status: 429,
+      message: 'Gemini model is temporarily busy. Please retry in a few seconds.',
     };
   }
   return {
@@ -137,60 +143,109 @@ app.post('/api/search/scan-batch', async (req, res) => {
       scraped: await scrapeWebsiteForJobs(url),
     }));
 
+    let batchRateLimited = false;
+
     const results: SiteScanResult[] = await runWithConcurrency(
       scrapedBatch,
       1,
       async ({ url, scraped }) => {
         if (scraped.status === 'ok' && scraped.data) {
-          try {
-            let jobs = await extractJobsFromScrapedPage(scraped.data, criteria);
+          const data = scraped.data;
+          const now = new Date().toISOString();
 
-            if (
-              jobs.length === 0 &&
-              useGoogleFallback &&
-              scraped.data.textContent.length < 450
-            ) {
-              const fallbackJobs = await fallbackSiteGoogleSearch(url, criteria);
-              if (fallbackJobs.length > 0) {
-                jobs = fallbackJobs;
-                return {
-                  url,
-                  status: 'ok',
-                  message: `Found ${jobs.length} via Google site index (JS-rendered page)`,
-                  jobsFound: jobs.length,
-                  jobs,
-                  careersPageChecked: scraped.data.careersPageChecked,
-                };
-              }
-            }
-
+          // 1. Instant smart extraction: JSON-LD, Greenhouse/Lever/Personio/Recruitee/Workable APIs, Puppeteer XHR/DOM & filtered HTML
+          const smart = await extractSmartJobsFromScrapedPage(
+            data,
+            criteria.keywords,
+            criteria.location
+          );
+          if (smart.jobs.length > 0) {
+            const jobs: JobListing[] = smart.jobs.map((item) => ({
+              id: crypto.randomUUID(),
+              ...item,
+              sourceType: 'website_scan',
+              sourceUrl: data.careersPageChecked || data.finalUrl,
+              foundAt: now,
+            }));
             return {
               url,
-              status: jobs.length > 0 ? 'ok' : 'no_jobs',
-              message:
-                jobs.length > 0
-                  ? `Extracted ${jobs.length} matching job${jobs.length === 1 ? '' : 's'}`
-                  : 'Scanned page — no matching openings found',
+              status: 'ok',
+              message: `Extracted ${jobs.length} job${jobs.length === 1 ? '' : 's'} via ${smart.method}`,
               jobsFound: jobs.length,
               jobs,
-              careersPageChecked: scraped.data.careersPageChecked,
-            };
-          } catch (err) {
-            const formatted = formatGeminiError(err);
-            return {
-              url,
-              status: 'error',
-              message: formatted.message,
-              jobsFound: 0,
-              jobs: [],
+              careersPageChecked: data.careersPageChecked,
             };
           }
+
+          // 2. Semantic Gemini extraction if direct code/ATS/Puppeteer extraction found 0
+          if (!batchRateLimited) {
+            try {
+              let jobs = await extractJobsFromScrapedPage(data, criteria);
+
+              if (
+                jobs.length === 0 &&
+                useGoogleFallback &&
+                data.textContent.length < 450
+              ) {
+                const fallbackJobs = await fallbackSiteGoogleSearch(url, criteria);
+                if (fallbackJobs.length > 0) {
+                  jobs = fallbackJobs;
+                  return {
+                    url,
+                    status: 'ok',
+                    message: `Found ${jobs.length} via Google site index (JS-rendered page)`,
+                    jobsFound: jobs.length,
+                    jobs,
+                    careersPageChecked: data.careersPageChecked,
+                  };
+                }
+              }
+
+              return {
+                url,
+                status: jobs.length > 0 ? 'ok' : 'no_jobs',
+                message:
+                  jobs.length > 0
+                    ? `Extracted ${jobs.length} matching job${jobs.length === 1 ? '' : 's'}`
+                    : data.usedPuppeteer
+                      ? 'Rendered with Puppeteer — no matching openings found'
+                      : 'Scanned page — no matching openings found',
+                jobsFound: jobs.length,
+                jobs,
+                careersPageChecked: data.careersPageChecked,
+              };
+            } catch (err) {
+              const formatted = formatGeminiError(err);
+              if (formatted.status === 429) {
+                batchRateLimited = true;
+              }
+              return {
+                url,
+                status: 'no_jobs',
+                message: `${data.usedPuppeteer ? 'Puppeteer' : 'HTML'} scanned (AI busy: ${formatted.message})`,
+                jobsFound: 0,
+                jobs: [],
+                careersPageChecked: data.careersPageChecked,
+              };
+            }
+          }
+
+          return {
+            url,
+            status: 'no_jobs',
+            message: data.usedPuppeteer
+              ? 'Rendered with Puppeteer — 0 matching openings found'
+              : 'Scanned HTML/ATS — 0 matching openings found',
+            jobsFound: 0,
+            jobs: [],
+            careersPageChecked: data.careersPageChecked,
+          };
         }
 
         const isHttpPageError =
           scraped.status === 'error' && scraped.message.startsWith('HTTP ');
 
-        if ((scraped.status === 'blocked' || isHttpPageError) && useGoogleFallback) {
+        if ((scraped.status === 'blocked' || isHttpPageError) && useGoogleFallback && !batchRateLimited) {
           try {
             const fallbackJobs = await fallbackSiteGoogleSearch(url, criteria);
             if (fallbackJobs.length > 0) {
@@ -211,6 +266,9 @@ app.post('/api/search/scan-batch', async (req, res) => {
             };
           } catch (err) {
             const formatted = formatGeminiError(err);
+            if (formatted.status === 429 || formatted.status === 503) {
+              batchRateLimited = true;
+            }
             return {
               url,
               status: scraped.status === 'blocked' ? 'blocked' : 'error',

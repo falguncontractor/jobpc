@@ -29,6 +29,7 @@ import type {
   SearchCriteria,
   SiteScanResult,
 } from './types/job';
+import { ApiFetchError, apiFetchJson } from './utils/api';
 import { downloadJobsCsv, downloadJobsXlsx } from './utils/exportCsv';
 
 type ActiveView = 'workbench' | 'scan_log';
@@ -40,23 +41,6 @@ const STORAGE_KEYS = {
   websites: 'scoutsheet_websites_v2',
   jobs: 'scoutsheet_jobs_v1',
 };
-
-async function parseJsonResponse<T>(response: Response): Promise<T> {
-  const rawText = await response.text();
-  const trimmed = rawText.trimStart();
-  if (trimmed.startsWith('<')) {
-    throw new Error(
-      `Server returned HTML instead of JSON (HTTP ${response.status}). Ensure the backend server is running and try again.`
-    );
-  }
-  try {
-    return JSON.parse(rawText) as T;
-  } catch {
-    throw new Error(
-      `Invalid JSON response from server (HTTP ${response.status}). Please retry.`
-    );
-  }
-}
 
 function isSafeHttpUrl(url: string): boolean {
   try {
@@ -178,6 +162,7 @@ export default function App() {
   const scanNextIndexRef = useRef(0);
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [needsSessionRefresh, setNeedsSessionRefresh] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [isExportingXlsx, setIsExportingXlsx] = useState(false);
 
@@ -212,6 +197,36 @@ export default function App() {
       // ignore storage errors
     }
   }, [jobs]);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetchJson<{ ok?: boolean; hasApiKey?: boolean }>('/api/health')
+      .then((data) => {
+        if (!cancelled) {
+          setNeedsSessionRefresh(false);
+          if (data && data.hasApiKey === false) {
+            setErrorBanner(
+              'GEMINI_API_KEY is missing on the server. Structured JobPosting pages still scan, while AI search/extraction requires GEMINI_API_KEY in Settings > Secrets or .env.'
+            );
+          }
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setNeedsSessionRefresh(
+            err instanceof ApiFetchError && err.kind === 'auth_redirect'
+          );
+          setErrorBanner(
+            err instanceof Error
+              ? err.message
+              : 'Could not reach backend API server (/api/health).'
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const parsedWebsites = useMemo(() => parseUrlList(websitesText), [websitesText]);
 
@@ -264,23 +279,19 @@ export default function App() {
 
   const handleRunGoogleSearch = async () => {
     setErrorBanner(null);
+    setNeedsSessionRefresh(false);
     setStatusMessage(null);
     setIsSearchingGoogle(true);
 
     try {
-      const response = await fetch('/api/search/google', {
+      const data = await apiFetchJson<{
+        jobs?: JobListing[];
+        groundingSources?: GroundingSource[];
+      }>('/api/search/google', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ criteria, siteHints: parsedWebsites }),
       });
-      const data = await parseJsonResponse<{
-        jobs?: JobListing[];
-        groundingSources?: GroundingSource[];
-        error?: string;
-      }>(response);
-      if (!response.ok) {
-        throw new Error(data.error || 'Google search failed');
-      }
 
       const incoming: JobListing[] = Array.isArray(data.jobs) ? data.jobs : [];
       const sources: GroundingSource[] = Array.isArray(data.groundingSources)
@@ -295,6 +306,9 @@ export default function App() {
           : 'Google Search completed with 0 matching openings. Try broadening keywords.'
       );
     } catch (err) {
+      setNeedsSessionRefresh(
+        err instanceof ApiFetchError && err.kind === 'auth_redirect'
+      );
       setErrorBanner(err instanceof Error ? err.message : 'Google Search failed');
     } finally {
       setIsSearchingGoogle(false);
@@ -323,7 +337,10 @@ export default function App() {
 
       const batch = urls.slice(i, i + BATCH_SIZE);
       try {
-        const response = await fetch('/api/search/scan-batch', {
+        const data = await apiFetchJson<{
+          results?: SiteScanResult[];
+          jobs?: JobListing[];
+        }>('/api/search/scan-batch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -332,15 +349,8 @@ export default function App() {
             useGoogleFallbackForBlocked: useGoogleFallback,
           }),
         });
-        const data = await parseJsonResponse<{
-          results?: SiteScanResult[];
-          jobs?: JobListing[];
-          error?: string;
-        }>(response);
-        if (!response.ok) {
-          throw new Error(data.error || 'Batch scan failed');
-        }
 
+        setNeedsSessionRefresh(false);
         const batchResults: SiteScanResult[] = Array.isArray(data.results) ? data.results : [];
         const batchJobs: JobListing[] = Array.isArray(data.jobs) ? data.jobs : [];
 
@@ -351,6 +361,14 @@ export default function App() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Batch error';
         setErrorBanner(msg);
+        const isTransportStop =
+          err instanceof ApiFetchError &&
+          (err.kind === 'auth_redirect' || err.kind === 'static_host' || err.kind === 'warmup');
+
+        if (err instanceof ApiFetchError && err.kind === 'auth_redirect') {
+          setNeedsSessionRefresh(true);
+        }
+
         const failedResults: SiteScanResult[] = batch.map((u) => ({
           url: u,
           status: 'error',
@@ -359,6 +377,12 @@ export default function App() {
           jobs: [],
         }));
         setScanResults((prev) => [...prev, ...failedResults]);
+
+        if (isTransportStop) {
+          scanNextIndexRef.current = i;
+          setScanState('paused');
+          return;
+        }
       }
 
       const doneCount = Math.min(i + batch.length, urls.length);
@@ -544,13 +568,24 @@ export default function App() {
               <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
               <span>{errorBanner}</span>
             </div>
-            <button
-              type="button"
-              onClick={() => setErrorBanner(null)}
-              className="text-xs font-medium text-red-700 hover:underline whitespace-nowrap shrink-0"
-            >
-              Dismiss
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {needsSessionRefresh && (
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="px-2.5 py-1 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md whitespace-nowrap"
+                >
+                  Refresh Session
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setErrorBanner(null)}
+                className="text-xs font-medium text-red-700 hover:underline whitespace-nowrap"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
 
@@ -633,9 +668,12 @@ export default function App() {
                       onChange={(e) =>
                         setCriteria((prev) => ({ ...prev, keywords: e.target.value }))
                       }
-                      placeholder="e.g. Warehouse, Logistics, Lagerhelfer, Packer"
+                      placeholder="e.g. Warehouse, Lagerhelfer, Kommissionierer, Werkstudent"
                       className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                     />
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Automatically expands English &amp; German SEO job terms (e.g. Lagerhelfer, Verpacker, Werkstudent, Spieleentwickler).
+                    </p>
                   </div>
 
                   <div>
@@ -1087,7 +1125,38 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Table Content / Loading / Empty States */}
+              {/* Live Scan Activity Strip (visible whenever scanning or after scan runs) */}
+              {(scanState !== 'idle' || scanResults.length > 0) && (
+                <div className="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2.5 text-slate-700 tabular-nums">
+                    {scanState === 'running' && (
+                      <Loader2 className="w-3.5 h-3.5 text-blue-700 animate-spin shrink-0" />
+                    )}
+                    <span className="font-medium">
+                      {scanState === 'running'
+                        ? `Scanning ${scanProgress.completed} / ${scanProgress.total} websites...`
+                        : scanState === 'paused'
+                          ? `Scan paused at ${scanProgress.completed} / ${scanProgress.total} websites`
+                          : `Scanned ${scanResults.length} website${scanResults.length === 1 ? '' : 's'}`}
+                    </span>
+                    <span aria-hidden="true" className="text-slate-400">·</span>
+                    <span>
+                      {scanResults.filter((r) => r.status === 'ok').length} matched
+                    </span>
+                    <span aria-hidden="true" className="text-slate-400">·</span>
+                    <span>{jobs.length} total jobs in sheet</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('scan_log')}
+                    className="font-medium text-blue-700 hover:underline whitespace-nowrap shrink-0"
+                  >
+                    View Full Scan Log ({scanResults.length})
+                  </button>
+                </div>
+              )}
+
+              {/* Table Content / Loading / Live Scan Feed / Empty States */}
               {isSearchingGoogle && jobs.length === 0 ? (
                 <div className="p-6 space-y-3">
                   {Array.from({ length: 6 }).map((_, idx) => (
@@ -1096,6 +1165,57 @@ export default function App() {
                       className="h-11 bg-slate-100 rounded-md animate-pulse"
                     />
                   ))}
+                </div>
+              ) : filteredJobs.length === 0 && (scanState !== 'idle' || scanResults.length > 0) && jobs.length === 0 ? (
+                <div className="divide-y divide-slate-200">
+                  <div className="px-5 py-4 bg-white flex items-center justify-between gap-4">
+                    <div>
+                      <h2 className="font-display text-sm font-semibold text-slate-900">
+                        {scanState === 'running'
+                          ? 'Scanning websites — matching jobs will appear here automatically'
+                          : 'Scan finished — review site status below'}
+                      </h2>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        Live per-site scan progress. Any extracted job rows appear in this table as soon as a site matches your criteria.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="max-h-[420px] overflow-y-auto divide-y divide-slate-100 text-xs">
+                    {scanResults
+                      .slice()
+                      .reverse()
+                      .slice(0, 30)
+                      .map((entry, idx) => (
+                        <div
+                          key={`${entry.url}-${idx}`}
+                          className="px-5 py-2.5 flex items-center justify-between gap-4"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="font-mono text-slate-800 truncate">{entry.url}</div>
+                            <div className="mt-0.5 text-slate-500 truncate">{entry.message}</div>
+                          </div>
+                          <span
+                            className={`font-medium whitespace-nowrap shrink-0 ${
+                              entry.status === 'ok'
+                                ? 'text-emerald-700'
+                                : entry.status === 'blocked'
+                                  ? 'text-amber-700'
+                                  : entry.status === 'error'
+                                    ? 'text-red-700'
+                                    : 'text-slate-500'
+                            }`}
+                          >
+                            {entry.status === 'ok'
+                              ? `${entry.jobsFound} matched`
+                              : entry.status === 'no_jobs'
+                                ? 'No match'
+                                : entry.status === 'blocked'
+                                  ? 'Blocked'
+                                  : 'Error'}
+                          </span>
+                        </div>
+                      ))}
+                  </div>
                 </div>
               ) : filteredJobs.length === 0 ? (
                 <div className="px-6 py-16 text-center max-w-lg mx-auto">
@@ -1106,7 +1226,7 @@ export default function App() {
                   </h2>
                   <p className="mt-2 text-sm text-slate-600 leading-relaxed">
                     {jobs.length === 0
-                      ? 'Run a live Google Search for Berlin warehouse student jobs or scan up to 100+ company career websites. Every match populates this sheet for one-click Excel or CSV export.'
+                      ? 'Run a live Google Search or scan our built-in 100 warehouse portals and ~200 game dev & tech company career pages. Every match populates this sheet for one-click Excel or CSV export.'
                       : 'Clear or adjust the search box or source filter above to view all collected jobs.'}
                   </p>
                   {jobs.length === 0 && (
@@ -1306,7 +1426,7 @@ export default function App() {
             {scanResults.length === 0 ? (
               <div className="px-6 py-14 text-center text-sm text-slate-500">
                 No websites scanned yet. Switch to the Scan Websites tab on the workbench to scan
-                up to 100+ URLs.
+                your loaded 100+ warehouse or ~200 game dev &amp; tech company URLs.
               </div>
             ) : (
               <div className="overflow-x-auto">

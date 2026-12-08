@@ -1,7 +1,8 @@
 import type { SearchCriteria } from '../types/job';
 
 export const DEFAULT_CRITERIA: SearchCriteria = {
-  keywords: 'Warehouse, Logistics, Lagerhelfer, Kommissionierer, Packer',
+  keywords:
+    'Warehouse, Logistics, Lagerhelfer, Lagermitarbeiter, Kommissionierer, Verpacker, Versandhelfer, Aushilfe Lager, Werkstudent',
   location: 'Berlin',
   candidateProfile: 'Student, English or German A2 level, part-time / Werkstudent / Minijob',
   jobType: 'student_parttime',

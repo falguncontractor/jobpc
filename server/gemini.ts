@@ -20,7 +20,7 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-async function callWithRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+async function callWithRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
@@ -37,7 +37,7 @@ async function callWithRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<
       if (!isTransient || attempt === maxAttempts) {
         throw err;
       }
-      await new Promise((resolve) => setTimeout(resolve, attempt * 1100));
+      await new Promise((resolve) => setTimeout(resolve, 700));
     }
   }
   throw lastError;
@@ -200,8 +200,8 @@ export async function searchJobsWithGoogle(
   ).slice(0, 60);
 
   const searchPrompt = [
-    `Search Google for active, real job openings matching:`,
-    `- Keywords: ${criteria.keywords}`,
+    `Search Google for active, real job openings using BOTH English and German SEO job titles & keywords:`,
+    `- Keywords: ${criteria.keywords} (also search equivalent German job titles like Lagerhelfer, Lagermitarbeiter, Kommissionierer, Verpacker, Versandhelfer, Aushilfe Lager, Werkstudent, Minijob, Quereinsteiger, or Spieleentwickler / Entwickler when relevant)`,
     `- Primary Location: ${criteria.location}`,
     `- Candidate Profile & Requirements: ${criteria.candidateProfile}`,
     `- Employment Type Preference: ${jobTypePrompt}`,
