@@ -660,6 +660,14 @@ export function extractDirectJobsFromScrapedPage(
     if (parsedLink.hash) continue;
     if (genericNavLabels.has(labelLower)) continue;
     if (/^(jobs|all|view|see|find)\b.*\bjobs$/i.test(label)) continue;
+    if (/\bfreie stellen\b|\boffene stellen\b|\bopen jobs\b/i.test(labelLower)) continue;
+    if (
+      parsedLink.hostname.toLowerCase().includes('linkedin.com') &&
+      pathLower.startsWith('/jobs/') &&
+      !pathLower.includes('/jobs/view/')
+    ) {
+      continue;
+    }
     if (
       /(\/personal\/|\/erfolgsgeschichten\/|\/fuer-unternehmen|\/for-employers|\/blog\/|\/news\/|\/press\/|\/about\/|\/imprint|\/privacy)/i.test(
         pathLower

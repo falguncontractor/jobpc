@@ -1,4 +1,4 @@
-import type { JobListing } from '../types/job';
+import type { GamesMapCompany, JobListing } from '../types/job';
 
 function escapeCsvCell(value: string): string {
   const cleaned = (value || '').replace(/\r?\n/g, ' ').trim();
@@ -192,34 +192,13 @@ function createStoredZip(files: Array<{ name: string; content: string }>): Blob 
   });
 }
 
-export function buildClientXlsxBlob(jobs: JobListing[]): Blob {
-  const headers = [
-    'Company Name',
-    'Website',
-    'Job Name',
-    'Apply Email',
-    'Apply Link',
-    'Where to Apply (Email / Link)',
-    'Location',
-    'Language & Student Fit',
-    'Job Details',
-  ];
-
-  const rows: string[][] = [
-    headers,
-    ...jobs.map((job) => [
-      cleanCellText(job.companyName || ''),
-      cleanCellText(job.website || ''),
-      cleanCellText(job.jobName || ''),
-      cleanCellText(job.applyEmail || ''),
-      cleanCellText(job.applyLink || ''),
-      cleanCellText(formatWhereToApply(job)),
-      cleanCellText(job.location || ''),
-      cleanCellText(job.languageFit || ''),
-      cleanCellText(job.jobDetails || ''),
-    ]),
-  ];
-
+function buildGenericXlsxBlob(
+  headers: string[],
+  dataRows: string[][],
+  widths: number[],
+  sheetName = 'Sheet1'
+): Blob {
+  const rows: string[][] = [headers, ...dataRows];
   const sharedStrings: string[] = [];
   const sharedIndex = new Map<string, number>();
   let totalRefs = 0;
@@ -234,7 +213,6 @@ export function buildClientXlsxBlob(jobs: JobListing[]): Blob {
     return idx;
   };
 
-  const widths = [24, 28, 34, 28, 42, 46, 20, 22, 58];
   const colsXml = widths
     .map((w, idx) => `<col min="${idx + 1}" max="${idx + 1}" width="${w}" customWidth="1"/>`)
     .join('');
@@ -245,7 +223,7 @@ export function buildClientXlsxBlob(jobs: JobListing[]): Blob {
       const styleId = rowIdx === 0 ? '1' : '2';
       const cellsXml = cells
         .map((val, colIdx) => {
-          const sIdx = intern(val);
+          const sIdx = intern(cleanCellText(val));
           return `<c r="${colLetters(colIdx)}${rNum}" t="s" s="${styleId}"><v>${sIdx}</v></c>`;
         })
         .join('');
@@ -255,6 +233,7 @@ export function buildClientXlsxBlob(jobs: JobListing[]): Blob {
     .join('');
 
   const lastRow = Math.max(1, rows.length);
+  const lastCol = colLetters(Math.max(0, headers.length - 1));
 
   const sharedStringsXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
@@ -265,12 +244,12 @@ export function buildClientXlsxBlob(jobs: JobListing[]): Blob {
   const sheetXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
-    `<dimension ref="A1:I${lastRow}"/>` +
+    `<dimension ref="A1:${lastCol}${lastRow}"/>` +
     `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` +
     `<sheetFormatPr defaultRowHeight="15"/>` +
     `<cols>${colsXml}</cols>` +
     `<sheetData>${sheetRowsXml}</sheetData>` +
-    `<autoFilter ref="A1:I${lastRow}"/>` +
+    `<autoFilter ref="A1:${lastCol}${lastRow}"/>` +
     `</worksheet>`;
 
   const stylesXml =
@@ -325,7 +304,7 @@ export function buildClientXlsxBlob(jobs: JobListing[]): Blob {
       content:
         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
         `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/relationships">` +
-        `<sheets><sheet name="Jobs" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+        `<sheets><sheet name="${escapeXml(sheetName)}" sheetId="1" r:id="rId1"/></sheets></workbook>`,
     },
     {
       name: 'xl/_rels/workbook.xml.rels',
@@ -341,6 +320,66 @@ export function buildClientXlsxBlob(jobs: JobListing[]): Blob {
     { name: 'xl/sharedStrings.xml', content: sharedStringsXml },
     { name: 'xl/worksheets/sheet1.xml', content: sheetXml },
   ]);
+}
+
+export function buildClientXlsxBlob(jobs: JobListing[]): Blob {
+  return buildGenericXlsxBlob(
+    [
+      'Company Name',
+      'Website',
+      'Job Name',
+      'Apply Email',
+      'Apply Link',
+      'Where to Apply (Email / Link)',
+      'Location',
+      'Language & Student Fit',
+      'Job Details',
+    ],
+    jobs.map((job) => [
+      job.companyName || '',
+      job.website || '',
+      job.jobName || '',
+      job.applyEmail || '',
+      job.applyLink || '',
+      formatWhereToApply(job),
+      job.location || '',
+      job.languageFit || '',
+      job.jobDetails || '',
+    ]),
+    [24, 28, 34, 28, 42, 46, 20, 22, 58],
+    'Jobs'
+  );
+}
+
+export function downloadGamesMapDirectoryXlsx(companies: GamesMapCompany[]): void {
+  const blob = buildGenericXlsxBlob(
+    [
+      'Company Name',
+      'Website',
+      'Career / Job Page',
+      'Scan Target URL',
+      'Email',
+      'City',
+      'State',
+      'Category',
+    ],
+    companies.map((c) => [
+      c.name,
+      c.website,
+      c.careerUrl,
+      c.scanUrl,
+      c.email,
+      c.city,
+      c.state,
+      c.category,
+    ]),
+    [28, 34, 42, 42, 28, 18, 20, 24],
+    'GamesMap_Companies'
+  );
+  triggerBlobDownload(
+    blob,
+    `gamesmap-de-companies-${new Date().toISOString().slice(0, 10)}.xlsx`
+  );
 }
 
 export async function downloadJobsXlsx(jobs: JobListing[]): Promise<void> {

@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import { fetchGamesMapDirectory } from './server/gamesmap.ts';
 import {
   extractJobsFromScrapedPage,
   fallbackSiteGoogleSearch,
@@ -104,6 +105,17 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.get('/api/directories/gamesmap', async (req, res) => {
+  try {
+    const forceRefresh = req.query.refresh === '1';
+    const data = await fetchGamesMapDirectory(forceRefresh);
+    res.json(data);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to fetch gamesmap.de directory';
+    res.status(500).json({ error: message });
+  }
+});
+
 app.post('/api/search/google', async (req, res) => {
   try {
     const criteria = parseCriteria(req.body?.criteria);
@@ -138,7 +150,7 @@ app.post('/api/search/scan-batch', async (req, res) => {
     const criteria = parseCriteria(req.body?.criteria);
     const useGoogleFallback = Boolean(req.body?.useGoogleFallbackForBlocked ?? true);
 
-    const scrapedBatch = await runWithConcurrency(urls, 3, async (url: string) => ({
+    const scrapedBatch = await runWithConcurrency(urls, 4, async (url: string) => ({
       url,
       scraped: await scrapeWebsiteForJobs(url),
     }));

@@ -33,3 +33,24 @@ export interface SiteScanResult {
   jobs: JobListing[];
   careersPageChecked?: string;
 }
+
+export interface GamesMapCompany {
+  name: string;
+  city: string;
+  state: string;
+  category: string;
+  website: string;
+  careerUrl: string;
+  scanUrl: string;
+  email: string;
+}
+
+export interface GamesMapDirectoryResponse {
+  fetchedAt: string;
+  totalCompanies: number;
+  withWebsitesCount: number;
+  berlinCount: number;
+  withCareerUrlCount: number;
+  companies: GamesMapCompany[];
+}
+
